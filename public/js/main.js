@@ -8,13 +8,13 @@ const app = $('#app');
 async function boot() {
   const me = await api('GET', '/api/me').catch(() => null);
   if (!me) return login();
-  if (me.role === 'participant') return participantApp(app);
+  if (me.role === 'participant') return location.hash === '#/home' ? login('participant', true) : participantApp(app);
   if (me.role === 'admin') return adminApp(app, me);
   if (me.role === 'evaluator') return evaluatorApp(app, me);
 }
 
 let access = 'name';
-async function login(as = location.hash === '#/staff' ? 'staff' : 'participant') {
+async function login(as = location.hash === '#/staff' ? 'staff' : 'participant', resume = false) {
   access = (await api('GET', '/api/public-config').catch(() => null))?.participant_access ?? 'name';
   const byCode = access === 'code';
   mount(app, html`
@@ -36,7 +36,10 @@ async function login(as = location.hash === '#/staff' ? 'staff' : 'participant')
     </section>
     <section class="login-form">
       <div class="card fade-in">
-        ${as === 'participant' && byCode ? html`<h2>Join the study</h2>
+        ${resume ? html`<div class="welcome-mark" aria-hidden="true"><span>✦</span><b>AI</b></div><h2>Welcome back</h2>
+        <p class="muted small">Your progress is saved. Continue where you left off.</p>
+        <button class="btn btn-primary" id="resume" style="width:100%;margin-top:.5rem">Continue Experiment</button>`
+        : as === 'participant' && byCode ? html`<h2>Join the study</h2>
         <p class="muted small">Enter the participant ID and access key from your invitation.</p>
         <form id="login-form" novalidate>
           <div class="field"><label for="u">Participant ID</label><input id="u" name="username" type="text" autocomplete="username" autocapitalize="characters" placeholder="P-XXXXXX" required></div>
@@ -66,6 +69,11 @@ async function login(as = location.hash === '#/staff' ? 'staff' : 'participant')
       </div>
     </section>
   </div>`);
+  if (resume) {
+    // replaceState, not location.hash, so onhashchange doesn't re-render the home page mid-boot.
+    $('#resume').onclick = () => { history.replaceState(null, '', location.pathname); boot(); };
+    return;
+  }
   const form = $('#join-form') || $('#login-form');
   form.onsubmit = (e) => {
     e.preventDefault();

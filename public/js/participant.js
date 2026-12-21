@@ -46,7 +46,7 @@ function shell(s, body, wide = false) {
       <div class="progress-bar" role="progressbar" aria-valuenow="${pr.pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pr.pct}%"></span></div>
     </div>`}
     <span class="badge" title="Anonymous research ID: ${s.code}" style="${ended ? 'margin-left:auto' : ''}">${s.name}</span>
-    ${!ended && html`<button class="btn btn-ghost btn-sm" id="withdraw">Withdraw</button>`}
+    ${!ended && html`<button class="btn btn-ghost btn-sm" id="exit">Exit</button><button class="btn btn-ghost btn-sm" id="withdraw">Withdraw</button>`}
     ${ended && html`<button class="btn btn-ghost btn-sm" id="signout">Sign out</button>`}
   </div></header>
   <main class="p-main stage-${s.screen} ${wide ? 'wide' : ''} fade-in">${body}</main>`;
@@ -62,6 +62,14 @@ function render(s) {
   if (w) w.onclick = async () => {
     if (await confirmBox('Withdraw from the study?', 'You can withdraw at any time without giving a reason. You will not be able to continue afterwards. The research team will handle your data as described in the participant information.', 'Withdraw', 'btn-danger'))
       act(w, 'withdraw');
+  };
+  // Exit keeps the session: progress is saved and the home page offers "Continue".
+  const ex = $('#exit');
+  if (ex) ex.onclick = async () => {
+    if (!(await confirmBox('Exit to the home page?', 'Your progress is saved. You can continue later from the home page in this browser.', 'Exit'))) return;
+    document.onvisibilitychange = null; // leaving on purpose is not a focus loss
+    location.hash = '#/home';
+    location.reload();
   };
   const so = $('#signout');
   if (so) so.onclick = logout;
