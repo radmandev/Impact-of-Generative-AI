@@ -258,3 +258,11 @@ dialog .d-foot { padding: .9rem 1.4rem; border-top: 1px solid var(--border); dis
 .scale-11 .choice { font-size: .8rem; padding: .5rem 0; }
 @media (max-width: 600px) { .scale-11 { grid-template-columns: repeat(6, 1fr); } }
 @media (max-width: 600px) { .p-main.stage-consent { margin-top: 1rem; padding: 0 .75rem; }.study-copy { padding: 1.5rem !important; }.study-copy h1 { font-size: 1.78rem; }.hero-flow { gap: .25rem; font-size: .62rem; }.hero-flow b { width: 8px; }.hero-flow span:nth-of-type(2) { display: none; }.study-art { min-height: 260px; }.ai-core { scale: .82; }.orbit-one { width: 210px; height: 210px; }.orbit-two { width: 280px; height: 135px; }.art-card-top { left: 5%; top: 12%; }.art-card-bottom { right: 4%; bottom: 13%; }.hero-actions { align-items: flex-start; flex-direction: column; gap: .75rem; } }
+/* HITL protocol: read-only option list with the AI's current recommendation highlighted, and AI recommendation chips. */
+.option-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .4rem; }
+.option-list li { display: flex; gap: .7rem; align-items: center; padding: .55rem .8rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.option-list li .letter { width: 26px; height: 26px; flex: none; border-radius: 7px; display: grid; place-items: center; font-weight: 700; font-size: .82rem; background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text-2); }
+.option-list li .badge { margin-left: auto; }
+.option-list li.is-ai { border-color: var(--blue-600); background: var(--blue-50); }
+.option-list li.is-ai .letter { background: var(--blue-600); border-color: var(--blue-600); color: #fff; }
+.ai-rec { margin-top: .5rem; padding: .4rem .6rem; border-radius: 8px; background: var(--blue-100); color: var(--navy-800); font-size: .85rem; }

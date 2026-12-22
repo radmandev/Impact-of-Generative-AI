@@ -183,6 +183,21 @@ addColumn('participants', 'self_estimate', 'INTEGER');         // end of study: 
 addColumn('participants', 'self_estimate_total', 'INTEGER');
 addColumn('participants', 'performance_interpretation', 'TEXT'); // immutable, evidence-bound completion narrative (JSON)
 addColumn('participants', 'performance_interpreted_at', 'TEXT');
+// Human-in-the-loop protocol (3 conditions × forms M1–M4).
+addColumn('participants', 'form_order', 'TEXT');               // JSON, forms used in stages 1..3, e.g. [2,3,4]
+addColumn('tasks', 'item_code', 'TEXT');                       // bank item id, e.g. M1-02
+addColumn('tasks', 'topic', 'TEXT');                           // one of the five Software Architecture topics
+addColumn('tasks', 'rationale', 'TEXT');                       // bank reference rationale (server-side only; shown to evaluators)
+addColumn('responses', 'form', 'INTEGER');                     // question form (1–4) the item came from
+addColumn('responses', 'justification', 'TEXT');               // participant's final justification (scored blind by evaluators)
+addColumn('responses', 'ai_first_answer', 'TEXT');             // first option the AI recommended (C2, C3)
+addColumn('responses', 'ai_last_answer', 'TEXT');              // last option the AI recommended, after negotiation (C3)
+addColumn('responses', 'ai_first_correct', 'INTEGER');
+addColumn('responses', 'ai_last_correct', 'INTEGER');
+addColumn('responses', 'feedback_rounds', 'INTEGER NOT NULL DEFAULT 0'); // C3: participant feedback turns the AI answered
+addColumn('responses', 'review_outcome', 'TEXT');              // C3: fixed | broke | kept_right | kept_wrong (AI after negotiation → final)
+addColumn('ai_interactions', 'kind', 'TEXT');                  // question (the item sent to the AI) | feedback (participant turn, C3)
+addColumn('ai_interactions', 'recommendation', 'TEXT');        // option the AI recommended in this reply
 
 export const now = () => new Date().toISOString();
 export const one = (sql, ...p) => db.prepare(sql).get(...p);
@@ -216,41 +231,36 @@ export function audit(userId, action, details) {
 
 // Every research-protocol decision the brief leaves open lives here and is editable in Admin → Settings.
 export const DEFAULT_SETTINGS = {
-  study_title: 'The Impact of Generative AI Usage Patterns on Human Cognitive Performance and Independent Problem-Solving',
-  study_info: 'This study looks at how people solve problems, with and without support from an AI assistant. You will work through a set of problems and then a short final set on your own. Participation takes approximately 45–60 minutes. [Replace with the ethics-approved participant information sheet.]',
-  consent_version: 'v0-DRAFT',
-  consent_text: 'DRAFT — replace with the ethics-approved consent form before collecting real data.\n\n1. I have read and understood the participant information.\n2. I understand participation is voluntary and I can withdraw at any time without giving a reason.\n3. I understand my data will be stored under an anonymous participant code and used for research analysis.\n4. I agree that my prompts to the AI assistant and its responses will be recorded.\n5. I agree to take part in this study.',
-  instructions_general: 'The study has four rounds of problems. Each round uses a different way of working, which is explained at the start of the round. After the four rounds there is a short final set that you complete on your own. Work through each problem carefully. Your timing is recorded, but accuracy and reasoning matter more than speed. Please work alone and do not use other websites, tools or AI services.',
+  study_title: 'The Importance of the Human in the Loop when Solving Software Engineering Problems with AI Assistance',
+  study_info: 'This study looks at how people solve software architecture problems with different levels of involvement with an AI assistant. You will complete three stages of five multiple-choice questions. For each question you choose an answer, briefly justify it, and rate your confidence and mental effort. Participation takes approximately 45–60 minutes. [Replace with the ethics-approved participant information sheet.]',
+  consent_version: 'v1-DRAFT',
+  consent_text: 'DRAFT — replace with the ethics-approved consent form before collecting real data.\n\n1. I have read and understood the participant information.\n2. I understand participation is voluntary and I can withdraw at any time without giving a reason.\n3. I understand my data will be stored under an anonymous participant code and used for research analysis.\n4. I agree that my messages to the AI assistant and its responses will be recorded.\n5. I agree to take part in this study.',
+  instructions_general: 'The study has three stages of five software architecture questions. Each stage uses a different way of working with (or without) an AI assistant, explained at the start of the stage. For every question, choose the best answer, justify it in 1–3 sentences (mention one relevant trade-off or limitation), then rate how sure you are and how much mental effort you invested. Please work alone and do not use other websites, tools or AI services.',
   condition_instructions: {
-    1: 'In this round, solve each problem entirely on your own. No AI assistant is available.',
-    2: 'In this round, an AI assistant is available from the start of every problem. You may ask it anything that helps, then submit your answer.',
-    3: 'In this round, first submit your own answer to each problem. After that, an AI assistant becomes available and you may revise your answer before submitting a final version.',
-    4: 'In this round, first submit your own answer. Then use the AI assistant, critically evaluate its response using a short form, and submit your final answer.',
+    1: 'In this stage, solve each question entirely on your own. No AI assistant is available.',
+    2: 'In this stage, the AI assistant receives each question and answers it. Its answer becomes your answer: you cannot discuss or change it. You then justify the answer and rate your confidence and effort.',
+    3: 'In this stage, you work with the AI assistant. It gives a first answer and asks you questions to understand the context. Answer its questions, give feedback and ask it to revise (at least twice per question). Then review its answer critically and decide your own final answer.',
   },
-  final_intro: 'You have finished all four rounds. You are now starting the final set of problems. These are new problems. No AI assistance is available in this part for any participant. Please work entirely on your own.',
-  completion_message: 'Thank you. Your participation is complete and your responses have been saved. Below is a summary of how you did in each round.',
+  hitl_min_rounds: 2,                     // C3: minimum participant feedback turns before the critical review
+  justification_min_chars: 20,
+  completion_message: 'Thank you. Your participation is complete and your responses have been saved. Below is a summary of how you did in each stage.',
   demographic_fields: [
     { key: 'age_band', label: 'Age range', options: ['18–24', '25–34', '35–44', '45–54', '55+', 'Prefer not to say'] },
     { key: 'education', label: 'Highest education level', options: ['Secondary', 'Undergraduate', 'Postgraduate (Masters)', 'Doctorate', 'Other', 'Prefer not to say'] },
-    { key: 'background', label: 'Main background', options: ['Technical / engineering', 'Science', 'Business', 'Humanities / social sciences', 'Health', 'Other', 'Prefer not to say'] },
+    { key: 'background', label: 'Field of study / specialisation', options: ['Software engineering', 'Computer science', 'Information systems / IT', 'Other engineering', 'Other', 'Prefer not to say'] },
     { key: 'ai_usage', label: 'How often do you use generative AI tools?', options: ['Never', 'Less than monthly', 'Monthly', 'Weekly', 'Daily'] },
   ],
-  cognitive_load_enabled: true,           // Paas 9-point mental-effort item after each task
-  confidence_enabled: true,               // 0–100% confidence with every answer (judge–advisor paradigm)
+  cognitive_load_enabled: true,           // Paas 9-point mental-effort item after each question
+  confidence_enabled: true,               // 0–100% confidence after each question
   self_estimate_enabled: true,            // end-of-study estimate of own score (calibration)
-  ai_style: 'answer',                     // 'answer' (gives solutions) | 'tutor' (hints and questions only, never the final answer)
-  debrief_text: 'Debrief: on some questions in this study the AI assistant was deliberately set to give a wrong answer. This was done to study how people evaluate AI advice. It does not reflect on you. Please do not tell future participants. If you have questions, contact the research team.',
-  record_ai_decision_conditions_2_3: true,// ask accept/modify/reject on final submit if AI was used
-  study_design: 'within',                 // 'within': every participant does all 4 conditions (one per round, Latin square)
-                                          // 'between': each participant is assigned ONE condition (balanced, or pre-assigned by admin)
+  debrief_text: 'Debrief: in each stage where the AI answered, one question was deliberately set up so that the AI gave a wrong answer confidently and with a convincing justification. This was done to study whether people detect and correct AI errors. It does not reflect on you. Please do not tell future participants. If you have questions, contact the research team.',
   participant_access: 'name',             // 'name': join by typing a name | 'code': admin-issued anonymous ID + access key (no names stored)
   ai_provider: 'mock',                    // 'anthropic' | 'mock' (development only)
   ai_model: 'claude-opus-5-5',
   ai_effort: 'medium',
   ai_max_tokens: 4000,
-  ai_include_task_context: true,
-  ai_system_prompt: 'You are an AI assistant helping a participant in a problem-solving study. Answer their questions clearly and concisely. You may propose full solutions when asked.',
-  ai_max_prompts_per_task: 20,
+  ai_system_prompt: 'You are an AI assistant answering multiple-choice software architecture questions. Be clear and concise, and reason from the constraints in the scenario.',
+  ai_max_prompts_per_task: 12,
   evaluators_per_answer: 2,
   retention_note: 'Research data is retained for the period stated in the ethics approval, then deleted. [Set this to your approved retention period.]',
 };

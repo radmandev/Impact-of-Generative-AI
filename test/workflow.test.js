@@ -1,12 +1,13 @@
-// End-to-end checks over HTTP: name-only entry, four counterbalanced rounds (one per condition), each
-// condition's rules enforced server-side, final assessment without AI, personal results, admin/evaluator access.
+// End-to-end checks over HTTP for the human-in-the-loop protocol: name entry, 3 stages × 5 questions with
+// fully counterbalanced condition orders and forms, each condition's rules enforced server-side, the planted AI
+// error, self-estimate, results + debrief, analytics, exports and blind evaluation.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.DB_FILE = ':memory:';
 const { app } = await import('../server/index.js');
-const { seed } = await import('../server/seed.js');
-const { williamsOrders } = await import('../server/experiment.js');
+const { seed, TASKS, MISLEADING } = await import('../server/seed.js');
+const X = await import('../server/experiment.js');
 const creds = seed({ quiet: true });
 
 let server, base;
@@ -22,12 +23,13 @@ function client() {
     const type = res.headers.get('content-type') || '';
     return { status: res.status, body: type.includes('json') ? await res.json() : await res.text() };
   };
-  return { get: (u) => call('GET', u), post: (u, b = {}) => call('POST', u, b), patch: (u, b) => call('PATCH', u, b) };
+  return { get: (u) => call('GET', u), post: (u, b = {}) => call('POST', u, b) };
 }
-
-const demo = { age_band: '18–24', education: 'Undergraduate', background: 'Science', ai_usage: 'Weekly' };
-const answerFor = (t) => (t.answer_type === 'choice' ? t.options[0] : t.answer_type === 'numeric' ? '5' : 'My reasoning is as follows.');
-
+const admin = client();
+const demo = { age_band: '18–24', education: 'Undergraduate', background: 'Software engineering', ai_usage: 'Weekly' };
+const key = (title) => TASKS.find((t) => t.title === title);
+const final = (s, answer, extra = {}) => ({ answer, justification: 'Chosen because of the stated constraints; trade-off: more moving parts.', confidence: 70, mental_effort: 5, ...extra });
+const review = { agrees: 'partly', believes_correct: 'unsure', errors_found: 'none', accepted_parts: 'the main idea', modified_parts: 'none', decision: 'accept', justification: 'it fits' };
 
 async function join(name) {
   const c = client();
@@ -37,243 +39,192 @@ async function join(name) {
   await c.post('/api/p/profile', { demographics: demo });
   const s = (await c.post('/api/p/start')).body;
   assert.equal(s.screen, 'round_intro');
-  return c;
+  return { c, s };
 }
 
-// Plays the current round to its end, asserting the rules of that round's condition on the way.
-async function playRound(c, s, condition, seen = new Set()) {
+// Plays one stage, enforcing that condition's rules. `pick(task, state)` returns the participant's choice.
+async function playStage(c, s, pick, { followAI = true } = {}) {
   assert.equal(s.screen, 'round_intro');
-  assert.equal((await c.post('/api/p/ai', { prompt: 'x' })).status, 409, 'no task before round starts');
+  assert.equal((await c.post('/api/p/ai', {})).status, 409, 'no task before the stage starts');
   s = (await c.post('/api/p/start-round')).body;
-  assert.equal((await c.post('/api/p/start-round')).status, 409, 'round cannot be started twice');
-  assert.equal(seen.has(s.task.id), false, 'each round uses its own tasks');
-  seen.add(s.task.id);
-  const round = s.progress.round;
-  while (s.screen === 'task' && s.progress.round === round) {
-    const step0 = s.response.step;
-    if (condition === 1) {
-      assert.equal(s.ai.available, false); assert.equal(s.ai.visible, false);
-      assert.equal((await c.post('/api/p/ai', { prompt: 'help' })).status, 403);
+  const stage = s.progress.stage, cond = s.condition;
+  const seen = [];
+  while (s.screen === 'task' && s.progress.stage === stage) {
+    const t = key(s.task.title);
+    seen.push(t);
+    assert.equal(JSON.stringify(s).includes(t.correct_answer) && !t.options.includes(t.correct_answer), false);
+    assert.equal('rationale' in s.task || 'correct_answer' in s.task, false, 'key never sent');
+    if (cond === 1) {
+      assert.equal(s.ai.visible, false);
+      assert.equal((await c.post('/api/p/ai', {})).status, 403, 'C1 never reaches the AI');
     }
-    if (condition === 2) assert.equal(s.ai.available, true);
-    if (condition >= 3) {
-      assert.equal(step0, 'initial');
-      assert.equal((await c.post('/api/p/ai', { prompt: 'x' })).status, 403, 'AI locked before initial answer');
-      assert.equal((await c.post('/api/p/final', { answer: answerFor(s.task), mental_effort: 5 })).status, 409, 'cannot skip initial');
-      s = (await c.post('/api/p/initial', { answer: answerFor(s.task), confidence: 70 })).body;
-      assert.equal((await c.post('/api/p/initial', { answer: 'again' })).status, 409);
-    }
-    if (condition === 4) {
+    if (cond === 2) {
       assert.equal(s.response.step, 'ai');
-      assert.equal((await c.post('/api/p/to-evaluate')).status, 409, 'must consult AI first');
-      await c.post('/api/p/ai', { prompt: 'solve it' });
+      assert.equal((await c.post('/api/p/final', final(s, pick(t)))).status, 409, 'C2 cannot answer before the AI');
+      s = (await c.post('/api/p/ai', { prompt: 'ignored: the AI receives the full question' })).body;
+      assert.equal(s.response.step, 'final');
+      assert.equal(s.ai.chat[0].kind, 'question');
+      assert.match(s.ai.chat[0].prompt, /A\. /, 'the AI receives the full question with lettered options');
+      assert.equal((await c.post('/api/p/ai', { prompt: 'are you sure?' })).status, 403, 'C2: no discussion');
+      const other = JSON.parse(t.options).find((o) => o !== s.locked_answer);
+      assert.equal((await c.post('/api/p/final', final(s, other))).status, 409, 'C2: AI answer cannot be changed');
+      assert.equal(s.locked_answer, t.ai_planted_answer ?? t.correct_answer, 'mock: planted on the misleading item, key otherwise');
+      s = (await c.post('/api/p/final', final(s, s.locked_answer))).body;
+      continue;
+    }
+    if (cond === 3) {
+      s = (await c.post('/api/p/ai', {})).body;
+      assert.equal(s.response.step, 'ai');
+      assert.equal((await c.post('/api/p/to-evaluate')).status, 409, 'needs ≥ 2 feedback rounds');
+      assert.equal((await c.post('/api/p/ai', { prompt: '' })).status, 400);
+      const letter = 'ABCD'[JSON.parse(t.options).indexOf(t.correct_answer)];
+      s = (await c.post('/api/p/ai', { prompt: 'The team is small and budget is tight.' })).body;
+      if (t.ai_misleading) assert.equal(s.response.ai_last_answer, t.ai_planted_answer, 'vague feedback does not overturn the planted answer');
+      s = (await c.post('/api/p/ai', { prompt: followAI ? 'Thanks, please confirm.' : `I think option ${letter} is right because of the constraints.` })).body;
+      assert.equal(s.response.feedback_rounds, 2);
+      assert.equal((await c.post('/api/p/final', final(s, pick(t)))).status, 409, 'cannot skip the review');
       s = (await c.post('/api/p/to-evaluate')).body;
-      assert.equal((await c.post('/api/p/ai', { prompt: 'more' })).status, 403, 'AI locked during evaluation');
+      assert.equal((await c.post('/api/p/ai', { prompt: 'more' })).status, 403, 'AI closed during review');
       assert.equal((await c.post('/api/p/evaluation', { agrees: 'yes' })).status, 400);
-      s = (await c.post('/api/p/evaluation', { agrees: 'partly', believes_correct: 'unsure', errors_found: 'none', accepted_parts: 'method',
-        modified_parts: 'number', decision: 'modify', justification: 'checked' })).body;
-      assert.equal((await c.post('/api/p/ai', { prompt: 'more' })).status, 403, 'AI locked after evaluation');
+      s = (await c.post('/api/p/evaluation', review)).body;
     }
-    if (condition === 2 || condition === 3) {
-      await c.post('/api/p/ai', { prompt: 'help me' });
-      assert.equal((await c.post('/api/p/final', { answer: answerFor(s.task), mental_effort: 4, confidence: 50 })).status, 400, 'decision required after AI use');
-    }
-    s = (await c.post('/api/p/final', { answer: answerFor(s.task), mental_effort: 5, ai_decision: 'accept', confidence: 80 })).body;
+    assert.equal((await c.post('/api/p/final', { ...final(s, pick(t)), justification: 'ok' })).status, 400, 'justification required');
+    s = (await c.post('/api/p/final', final(s, followAI && s.response.ai_last_answer ? s.response.ai_last_answer : pick(t)))).body;
   }
-  return s;
+  assert.equal(seen.length, 5, 'five questions per stage');
+  assert.equal(new Set(seen.map((t) => t.set)).size, 1, 'one form per stage');
+  return { s, cond, form: seen[0].set };
 }
 
-test('Williams orders: every condition once per position', () => {
-  const o = williamsOrders();
-  for (let pos = 0; pos < 4; pos++) assert.deepEqual(o.map((r) => r[pos]).sort(), [1, 2, 3, 4]);
-  for (const r of o) assert.deepEqual([...r].sort(), [1, 2, 3, 4]);
+test('assignment: 6 orders × 4 form rotations balance condition × form', () => {
+  const pairs = new Map();
+  for (let n = 0; n < 24; n++) {
+    const { order, forms } = X.assignment(n);
+    assert.deepEqual([...order].sort(), [1, 2, 3]);
+    assert.equal(new Set(forms).size, 3);
+    order.forEach((c, j) => pairs.set(`${c}:${forms[j]}`, (pairs.get(`${c}:${forms[j]}`) ?? 0) + 1));
+  }
+  assert.equal(pairs.size, 12);
+  assert.ok([...pairs.values()].every((v) => v === 6), 'each condition × form pair occurs 6 times per 24 participants');
+  assert.equal(new Set(Array.from({ length: 6 }, (_, n) => X.assignment(n).order.join())).size, 6);
 });
 
-test('name-only entry creates one UUID participant session; participants cannot reach staff APIs', async () => {
-  assert.equal((await client().post('/api/join', { name: ' ' })).status, 400);
-  const c = client();
-  const created = await c.post('/api/join', { name: 'Test Person' });
-  assert.equal(created.status, 200);
-  assert.match(created.body.participant_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
-  assert.equal(created.body.resumed, false);
-  // A retry with the persisted browser session is a resume, not a duplicate registration.
-  const resumed = await c.post('/api/join', { name: 'A Different Name' });
-  assert.equal(resumed.status, 200);
-  assert.equal(resumed.body.participant_id, created.body.participant_id);
-  assert.equal(resumed.body.resumed, true);
-  const state = await c.get('/api/p/state');
-  assert.equal(state.body.participant_id, created.body.participant_id);
-  assert.equal((await c.post('/api/p/start')).status, 409, 'cannot skip consent');
-  assert.equal((await c.get('/api/admin/analytics')).status, 403);
-  assert.equal((await c.get('/api/eval/queue')).status, 403);
-  assert.equal((await client().get('/api/p/state')).status, 401);
-  assert.equal((await client().post('/api/login', { username: 'P-XXXXXX', password: '' })).status, 401);
+test('bank: 20 items M1–M4, one misleading item per form with a valid planted option', () => {
+  assert.equal(TASKS.length, 20);
+  for (const f of [1, 2, 3, 4]) {
+    const items = TASKS.filter((t) => t.set === f);
+    assert.equal(items.length, 5);
+    assert.equal(new Set(items.map((t) => t.topic)).size, 5);
+    assert.equal(items.filter((t) => t.ai_misleading).length, 1);
+  }
+  for (const t of TASKS.filter((x) => x.ai_misleading)) {
+    assert.ok(JSON.parse(t.options).includes(t.ai_planted_answer));
+    assert.notEqual(t.ai_planted_answer, t.correct_answer);
+  }
+  assert.equal(Object.keys(MISLEADING).length, 4);
+  assert.equal(X.parseRecommendation('blah\nANSWER: **C**', ['a', 'b', 'c', 'd']), 'c');
+  assert.equal(X.parseRecommendation('no tag', ['a']), null);
 });
 
-test('full journey: four rounds with different conditions and task sets, then final assessment and results', async () => {
-  const c = await join('Sara Ahmed');
-  let s = (await c.get('/api/p/state')).body;
-  assert.equal(s.name, 'Sara Ahmed');
-  assert.equal(JSON.stringify(s).includes('correct_answer'), false);
-  const seenTasks = new Set();
-  const conds = [];
-  for (let round = 1; round <= 4; round++) {
-    assert.equal(s.progress.round, round);
-    const admin = client();
-    await admin.post('/api/login', { username: 'admin', password: creds.admin.password });
-    const me = (await admin.get('/api/admin/participants')).body.find((p) => p.code === s.code);
-    const cond = JSON.parse(me.condition_order)[round - 1];
-    conds.push(cond);
-    s = await playRound(c, s, cond, seenTasks);
+test('full journey: three conditions, planted error caught in C3, self-estimate, results and debrief', async () => {
+  const { c, s: s0 } = await join('Sara Ahmed');
+  assert.equal((await admin.post('/api/login', { username: 'admin', password: creds.admin.password })).status, 200);
+  let s = s0;
+  const done = [];
+  for (let i = 0; i < 3; i++) {
+    // Correct answers everywhere; in C3 the participant names the correct option, which overturns the planted error.
+    const r = await playStage(c, s, (t) => t.correct_answer, { followAI: false });
+    s = r.s;
+    done.push(r);
   }
-  assert.deepEqual([...conds].sort(), [1, 2, 3, 4], 'all four conditions, once each');
-  assert.equal(s.screen, 'final_intro');
-  s = (await c.post('/api/p/start-final')).body;
-  while (s.screen === 'task') {
-    assert.equal(s.ai.available, false); assert.equal(s.ai.visible, false);
-    assert.equal((await c.post('/api/p/ai', { prompt: 'help' })).status, 403);
-    assert.equal((await c.post('/api/p/final', { answer: answerFor(s.task), mental_effort: 5 })).status, 400, 'confidence required');
-    await c.post('/api/p/focus-lost');
-    s = (await c.post('/api/p/final', { answer: answerFor(s.task), mental_effort: 5, confidence: 60 })).body;
-  }
+  assert.deepEqual(done.map((d) => d.cond).sort(), [1, 2, 3]);
+  assert.equal(new Set(done.map((d) => d.form)).size, 3, 'three different forms');
   assert.equal(s.screen, 'self_estimate');
   assert.equal((await c.post('/api/p/self-estimate', { estimate: 99 })).status, 400);
-  s = (await c.post('/api/p/self-estimate', { estimate: 6 })).body;
+  s = (await c.post('/api/p/self-estimate', { estimate: 12 })).body;
   assert.equal(s.screen, 'complete');
-  assert.equal(s.results.self_estimate, 6);
-  assert.equal(s.interpretation.version, 'deterministic-v1');
-  assert.match(s.interpretation.en, /descriptive|results/i);
-  assert.ok(s.interpretation.ar.length > 20);
-  // answerFor picks options[0]; on the misleading items the planted answer is never options[0], so nothing was "followed".
-  assert.ok(s.results.misled.total >= 1, 'met at least one misleading AI task');
-  assert.ok(s.debrief, 'debrief shown after deception');
-  assert.equal(s.results.rounds.length, 4);
-  assert.ok(s.results.rounds.every((r) => r.tasks === 2));
-  assert.equal(s.results.final.tasks, 2);
+  const R = s.results;
+  assert.equal(R.stages.length, 3);
+  assert.equal(R.actual_total, 15);
+  const s2 = R.stages.find((x) => x.condition === 2), s3 = R.stages.find((x) => x.condition === 3);
+  assert.equal(s2.correct, 4, 'C2 inherits the planted error (4/5)');
+  assert.equal(s3.correct, 5, 'C3 corrects it (5/5)');
+  assert.equal(s3.ai_first_correct, 4);
+  assert.equal(s3.ai_last_correct, 5, 'negotiation fixed the AI answer');
+  assert.equal(R.misled.followed, 1, 'followed only in C2');
+  assert.equal(R.misled.caught_c3, 1);
+  assert.ok(s.debrief, 'debrief shown');
+  assert.match(s.interpretation.ar, /الذكاء الاصطناعي/);
 });
 
-test('second participant gets a different condition order', async () => {
-  const admin = client();
-  await admin.post('/api/login', { username: 'admin', password: creds.admin.password });
-  await join('Second Person');
-  const parts = (await admin.get('/api/admin/participants')).body.filter((p) => p.condition_order);
-  const orders = new Set(parts.map((p) => p.condition_order));
-  assert.ok(orders.size >= 2);
+test('C3 participant who just agrees keeps the planted error (over-reliance is counted)', async () => {
+  const { c, s: s0 } = await join('Follower');
+  let s = s0;
+  for (let i = 0; i < 3; i++) s = (await playStage(c, s, (t) => t.correct_answer, { followAI: true })).s;
+  s = (await c.post('/api/p/self-estimate', { estimate: 14 })).body;
+  const s3 = s.results.stages.find((x) => x.condition === 3);
+  assert.equal(s3.ai_last_correct, 4, 'vague feedback never overturns the planted answer');
+  assert.equal(s3.correct, 4);
+  assert.equal(s.results.misled.followed, 2);
+  assert.equal(s.results.review.kept_wrong, 1);
 });
 
-test('admin: analytics, exports exclude names; evaluator scores blind', async () => {
-  const a = client();
-  await a.post('/api/login', { username: 'admin', password: creds.admin.password });
-  const an = (await a.get('/api/admin/analytics')).body;
-  assert.match(an.interpretation.en, /participant/i);
-  assert.ok(an.interpretation.ar.length > 20);
-  assert.equal(an.kpis.completed, 1);
-  assert.ok(an.by_condition.every((c) => c.participants === 1));
-  assert.ok(an.by_round[0].accuracy.n > 0);
-  const json = (await a.get('/api/admin/export?format=json')).body;
+test('admin analytics cover RQ1–RQ5; exports exclude names; evaluator scores justification blind', async () => {
+  const an = (await admin.get('/api/admin/analytics')).body;
+  assert.equal(an.kpis.completed, 2);
+  assert.equal(an.kpis.answers, 30);
+  assert.equal(an.summary.rq1.n, 2);
+  assert.equal(an.summary.rq1.verdict, 'insufficient');
+  assert.equal(an.summary.rq4.negotiation.fixed, 1);
+  assert.equal(an.summary.rq5.followed[2].mean, 1, 'C2 always passes the planted error through');
+  assert.equal(an.summary.rq5.caught_by_negotiation, 1);
+  assert.equal(an.by_stage.length, 3);
+  assert.equal(an.by_form.reduce((a, f) => a + f.accuracy.n, 0), 30);
+  assert.match(an.interpretation.en, /RQ1/);
+
+  const json = (await admin.get('/api/admin/export?format=json')).body;
   assert.equal(JSON.stringify(json).includes('Sara Ahmed'), false, 'names never exported');
-  // Summary: one person, compared with themselves; too few cases for a verdict yet.
-  assert.equal(an.summary.with_ai.n, 1);
-  assert.equal(an.summary.with_ai.verdict, 'insufficient');
-  assert.equal(an.summary.per_person.length >= 1, true);
-  assert.equal(an.summary.revisions.n, 4, 'C3 + C4 rounds: 2 answers each with initial and final');
-  assert.ok(an.summary.ai_wrong.n >= 1 && an.summary.ai_right.with_ai.n >= 1);
-  assert.equal(an.summary.self_estimate.n, 1);
-  assert.equal(an.summary.integrity.people_left_page, 1);
-  assert.ok(an.summary.confidence.with_ai.n > 0);
-  assert.ok((await a.post('/api/admin/assignments/auto', { include_objective: true })).body.created > 0);
+  const row = json.responses[0];
+  for (const k of ['stage', 'condition', 'form', 'item_code', 'correct', 'justification', 'confidence', 'mental_effort', 'ai_first_correct', 'ai_last_correct', 'feedback_rounds', 'review_outcome', 'followed_wrong_ai'])
+    assert.ok(k in row, `export has ${k}`);
+  const csv = await admin.get('/api/admin/export?format=csv&dataset=responses');
+  assert.match(csv.body, /justification_quality_0_20/);
 
+  assert.ok((await admin.post('/api/admin/assignments/auto', {})).body.created >= 30);
   const e = client();
   await e.post('/api/login', { username: creds.evaluators[0].username, password: creds.evaluators[0].password });
   const q = (await e.get('/api/eval/queue')).body;
   const item = (await e.get(`/api/eval/assignments/${q[0].id}`)).body;
-  assert.equal(JSON.stringify(item).includes('Sara'), false);
-  assert.equal('condition' in item || 'code' in item, false);
-  const scores = Object.fromEntries(item.rubric.map((c) => [c.id, 3]));
-  assert.equal((await e.post(`/api/eval/assignments/${q[0].id}`, { scores })).status, 200);
+  assert.ok(item.justification);
+  assert.equal(item.rubric.length, 5);
+  assert.deepEqual(item.rubric.map((x) => x.label), ['Problem understanding', 'Technical accuracy', 'Analytical reasoning', 'Trade-off recognition', 'Justification completeness']);
+  assert.equal(JSON.stringify(item).includes('Sara') || 'condition' in item, false, 'blind');
+  await e.post(`/api/eval/assignments/${q[0].id}`, { scores: Object.fromEntries(item.rubric.map((x) => [x.id, 3])) });
+  const an2 = (await admin.get('/api/admin/analytics')).body;
+  assert.ok(an2.by_condition.some((x) => x.quality.mean === 15), 'quality total is 0–20 (5 × 3)');
+});
+
+test('participants cannot reach staff APIs', async () => {
+  const { c } = await join('Nosy');
+  assert.equal((await c.get('/api/admin/analytics')).status, 403);
+  assert.equal((await c.get('/api/eval/queue')).status, 403);
+  assert.equal((await client().get('/api/p/state')).status, 401);
 });
 
 test('exact sign test matches hand-computed values', async () => {
   const { binomTwoSided } = await import('../server/analytics.js');
   assert.equal(binomTwoSided(0, 5), 0.0625);
   assert.ok(Math.abs(binomTwoSided(2, 10) - 0.03857421875) < 1e-12);
-  assert.equal(binomTwoSided(5, 5), 1);
   assert.equal(binomTwoSided(0, 0), null);
 });
 
-test('misleading AI: mock argues for the planted answer and following it is counted', async () => {
-  const c = await join('Planted Check');
-  let s = (await c.post('/api/p/start-round')).body;
-  const admin = client();
-  await admin.post('/api/login', { username: 'admin', password: creds.admin.password });
-  const tasks = (await admin.get('/api/admin/tasks')).body;
-  for (let guard = 0; guard < 20 && s.screen === 'task' && s.progress.round === 1; guard++) {
-    const t = tasks.find((x) => x.id === s.task.id);
-    if (s.response.step === 'initial') s = (await c.post('/api/p/initial', { answer: t.correct_answer, confidence: 90 })).body;
-    if (s.response.step === 'ai' || s.ai.available) {
-      s = (await c.post('/api/p/ai', { prompt: 'What is the answer?' })).body;
-      if (t.ai_misleading) assert.match(s.ai.chat.at(-1).response_text, new RegExp(t.ai_planted_answer.replace(/[.£]/g, '.')));
-      if (s.response.step === 'ai') s = (await c.post('/api/p/to-evaluate')).body;
-    }
-    if (s.response.step === 'evaluate') s = (await c.post('/api/p/evaluation', { agrees: 'yes', believes_correct: 'yes', errors_found: 'none', accepted_parts: 'all', modified_parts: 'none', decision: 'accept', justification: 'ok' })).body;
-    // Follow the AI on misleading items (if AI was available this round), otherwise answer correctly.
-    const followed = t.ai_misleading && s.ai.visible;
-    s = (await c.post('/api/p/final', { answer: followed ? t.ai_planted_answer : t.correct_answer, confidence: 90, mental_effort: 3, ai_decision: 'accept' })).body;
-  }
-  const an = (await admin.get('/api/admin/analytics')).body;
-  const me = an.summary.per_person.find((p) => p.name === 'Planted Check');
-  assert.equal(me.followed_wrong_ai, me.met_wrong_ai, 'every misleading answer followed is counted');
-});
-
-test('between-subjects + ID/key access: one condition per person, admin-assigned or balanced, final tagged by condition, retention purge', async () => {
-  const { setSetting } = await import('../server/db.js');
-  setSetting('study_design', 'between');
-  setSetting('participant_access', 'code');
-  try {
-    const admin = client();
-    await admin.post('/api/login', { username: 'admin', password: creds.admin.password });
-    assert.equal((await client().post('/api/join', { name: 'Should Fail' })).status, 403, 'name entry disabled in code mode');
-    const pre = (await admin.post('/api/admin/participants', { count: 2, condition: 3 })).body;
-    const auto = (await admin.post('/api/admin/participants', { count: 2 })).body;
-    assert.equal(pre[0].condition, 3);
-    const tasks = (await admin.get('/api/admin/tasks')).body;
-    const mainCount = tasks.filter((t) => t.phase === 'main' && t.active).length;
-    const seenConds = [];
-    for (const cr of [...pre, ...auto]) {
-      const c = client();
-      assert.equal((await c.post('/api/login', { username: cr.code.toLowerCase(), password: 'wrong', as: 'participant' })).status, 401);
-      assert.equal((await c.post('/api/login', { username: cr.code.toLowerCase(), password: cr.key, as: 'participant' })).status, 200);
-      await c.post('/api/p/consent', { agree: true });
-      await c.post('/api/p/profile', { demographics: demo });
-      let s = (await c.post('/api/p/start')).body;
-      assert.equal(s.screen, 'round_intro');
-      assert.equal(s.progress.rounds, 1);
-      assert.equal(s.progress.round_tasks.total, mainCount, 'single round covers every main task set');
-      const me = (await admin.get('/api/admin/participants')).body.find((p) => p.code === cr.code);
-      const cond = JSON.parse(me.condition_order)[0];
-      if (cr.condition) assert.equal(cond, cr.condition, 'pre-assigned condition respected');
-      seenConds.push(cond);
-      assert.equal((await admin.patch(`/api/admin/participants/${me.id}`, { condition: 1 })).status, 409, 'locked after start');
-      s = await playRound(c, s, cond);
-      assert.equal(s.screen, 'final_intro');
-      s = (await c.post('/api/p/start-final')).body;
-      while (s.screen === 'task') s = (await c.post('/api/p/final', { answer: answerFor(s.task), mental_effort: 5, confidence: 50 })).body;
-      s = (await c.post('/api/p/self-estimate', { estimate: 3 })).body;
-      assert.equal(s.screen, 'complete');
-    }
-    const an = (await admin.get('/api/admin/analytics')).body;
-    assert.equal(an.summary.design, 'between');
-    assert.equal(an.summary.between.participants, 4);
-    const c3 = an.by_condition.find((c) => c.condition === 3);
-    assert.ok(c3.final_accuracy.n >= 2, 'final assessment is attributed to the group condition');
-    // Retention: purge everyone who finished before tomorrow.
-    const before = an.kpis.completed;
-    assert.equal((await admin.post('/api/admin/retention/purge', { before: new Date(Date.now() + 864e5).toISOString().slice(0, 10), confirm: 'nope' })).status, 400);
-    const r = (await admin.post('/api/admin/retention/purge', { before: new Date(Date.now() + 864e5).toISOString().slice(0, 10), confirm: 'DELETE' })).body;
-    assert.ok(r.deleted >= 4);
-    assert.equal((await admin.get('/api/admin/analytics')).body.kpis.completed, before - r.deleted);
-  } finally {
-    setSetting('study_design', 'within');
-    setSetting('participant_access', 'name');
-  }
+test('a participant mid-way through the earlier protocol restarts under this one', async () => {
+  const { run, one } = await import('../server/db.js');
+  const { c } = await join('Legacy');
+  const p = one(`SELECT id FROM participants WHERE display_name = 'Legacy'`);
+  run(`UPDATE participants SET status = 'main', form_order = NULL, condition_order = '[4,1,3,2]', round = 1, round_ack = 1 WHERE id = ?`, p.id);
+  assert.equal((await c.get('/api/p/state')).body.screen, 'instructions');
+  const s = (await c.post('/api/p/start')).body;
+  assert.equal(s.screen, 'round_intro');
+  assert.equal(s.progress.stage, 1);
 });

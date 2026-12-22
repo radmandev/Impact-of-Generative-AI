@@ -31,8 +31,8 @@ async function queue() {
   show(html`<div class="page-h"><div><h1>Scoring queue</h1><p>${open.length} to score · ${q.length - open.length} completed</p></div>
     ${open.length > 0 && html`<a class="btn btn-primary" href="#/a/${open[0].id}">Start next</a>`}</div>
     <div class="alert info" style="margin-bottom:1rem">Answers are shown without participant identity, experimental condition or AI transcripts, so that scoring stays blind. Score each answer only against the rubric.</div>
-    <div class="card" style="padding:0">${q.length ? html`<div class="table-wrap" style="border:0"><table><thead><tr><th>#</th><th>Task</th><th>Category</th><th>Status</th><th></th></tr></thead><tbody>
-      ${q.map((a) => html`<tr><td class="mono">${a.id}</td><td>${a.title}</td><td><span class="badge blue">${a.category}</span></td>
+    <div class="card" style="padding:0">${q.length ? html`<div class="table-wrap" style="border:0"><table><thead><tr><th>#</th><th>Question</th><th>Topic</th><th>Status</th><th></th></tr></thead><tbody>
+      ${q.map((a) => html`<tr><td class="mono">${a.id}</td><td>${a.title}</td><td><span class="badge blue">${a.topic || ''}</span></td>
         <td>${a.completed_at ? html`<span class="badge good">Scored ${dt(a.completed_at)}</span>` : html`<span class="badge warn">To score</span>`}</td>
         <td class="num"><a class="btn btn-ghost btn-sm" href="#/a/${a.id}">${a.completed_at ? 'Review' : 'Score'}</a></td></tr>`)}
       </tbody></table></div>` : html`<div class="empty"><strong>Nothing assigned yet</strong>The research administrator will assign answers to you.</div>`}</div>`);
@@ -45,15 +45,16 @@ async function scoring(id) {
       ${a.completed_at && html`<span class="badge good">Previously scored · you can revise</span>`}</div>
     <div class="grid grid-2" style="align-items:start">
       <section class="card stack">
-        <div><span class="badge blue">${t.category}</span> <span class="badge">${t.answer_type}</span></div>
-        <h2>${t.title}</h2><div class="problem">${t.description}</div>
-        ${t.instructions && html`<p class="muted pre">${t.instructions}</p>`}
-        ${t.options && html`<p class="small muted">Options: ${t.options.join(' · ')}</p>`}
-        ${t.correct_answer && html`<p class="small"><strong>Reference answer:</strong> ${t.correct_answer}</p>`}
-        <p class="section-label">Answer to score</p><div class="readonly-answer">${a.answer || '(empty)'}</div>
+        <div><span class="badge blue">${t.topic || ''}</span> <span class="badge mono">${t.item_code || ''}</span></div>
+        <div class="problem">${t.description}</div><h2>${t.title}</h2>
+        ${t.options && html`<ol class="option-list">${t.options.map((o, i) => html`<li class="${o === a.answer ? 'is-ai' : ''}"><span class="letter">${'ABCDEFGH'[i]}</span><span>${o}</span>${o === a.answer ? html`<span class="badge blue">Chosen</span>` : ''}</li>`)}</ol>`}
+        ${t.correct_answer && html`<p class="small"><strong>Keyed answer:</strong> ${t.correct_answer}</p>`}
+        ${t.rationale && html`<p class="small muted"><strong>Reference rationale:</strong> ${t.rationale}</p>`}
+        <p class="section-label">Justification to score</p><div class="readonly-answer">${a.justification || '(empty)'}</div>
+        <p class="small muted">Score the reasoning in the justification, separately from whether the chosen option is the keyed one.</p>
       </section>
       <section class="card"><form id="f-score">
-        <h2>Rubric</h2><p class="muted small">Score each criterion from 0 to its maximum.</p>
+        <h2>Rubric</h2><p class="muted small">Five criteria, each 0–4 (total 0–20).</p>
         ${a.rubric.map((c) => html`<fieldset class="rubric-row" style="border:0;border-bottom:1px solid var(--border);margin:0;padding:.9rem 0">
           <legend style="font-weight:650">${c.label}</legend><p class="small muted" style="margin:.2rem 0 .5rem">${c.description}</p>
           <div class="scale" style="grid-template-columns:repeat(${c.max_score + 1},1fr)">${Array.from({ length: c.max_score + 1 }, (_, n) =>

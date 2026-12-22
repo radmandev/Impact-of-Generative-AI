@@ -103,8 +103,6 @@ P.post('/consent', act((id, b) => X.consent(id, b.agree)));
 P.post('/profile', act((id, b) => X.profile(id, b.demographics)));
 P.post('/start', act(X.start));
 P.post('/start-round', act(X.startRound));
-P.post('/start-final', act(X.startFinal));
-P.post('/initial', act((id, b) => X.submitInitial(id, b.answer, b.confidence)));
 P.post('/focus-lost', (req, res) => { X.focusLost(req.user.id); res.json({ ok: true }); });
 P.post('/self-estimate', act((id, b) => X.selfEstimate(id, b.estimate)));
 P.post('/ai', act((id, b) => X.askAI(id, b.prompt)));
@@ -119,7 +117,7 @@ const E = express.Router();
 E.use(requireRole('evaluator'));
 const rubric = () => all('SELECT id, key, label, description, max_score FROM rubric_criteria WHERE active = 1 ORDER BY sort_order, id');
 E.get('/queue', (req, res) => res.json(all(`
-  SELECT a.id, a.completed_at, a.assigned_at, t.title, t.category, t.phase FROM eval_assignments a
+  SELECT a.id, a.completed_at, a.assigned_at, t.title, t.topic, t.item_code FROM eval_assignments a
   JOIN responses r ON r.id = a.response_id JOIN tasks t ON t.id = r.task_id
   WHERE a.evaluator_id = ? ORDER BY a.completed_at IS NOT NULL, a.id`, req.user.id)));
 function assignmentFor(req) {
@@ -127,13 +125,13 @@ function assignmentFor(req) {
   if (!a) throw new Rule('Assignment not found.', 404);
   return a;
 }
-// Blind review: no participant code, condition, answer kind, AI transcript or timestamps.
+// Blind review: no participant code, condition, AI transcript or timestamps; only the chosen option and its justification.
 E.get('/assignments/:id', (req, res) => {
   const a = assignmentFor(req);
   const r = one('SELECT * FROM responses WHERE id = ?', a.response_id);
-  const t = one('SELECT title, category, description, instructions, answer_type, options, correct_answer FROM tasks WHERE id = ?', r.task_id);
+  const t = one('SELECT title, topic, item_code, description, instructions, answer_type, options, correct_answer, rationale FROM tasks WHERE id = ?', r.task_id);
   const scores = Object.fromEntries(all('SELECT criterion_id, score FROM human_scores WHERE assignment_id = ?', a.id).map((s) => [s.criterion_id, s.score]));
-  res.json({ id: a.id, task: { ...t, options: t.options ? JSON.parse(t.options) : null }, answer: a.answer_kind === 'initial' ? r.initial_answer : r.final_answer,
+  res.json({ id: a.id, task: { ...t, options: t.options ? JSON.parse(t.options) : null }, answer: r.final_answer, justification: r.justification,
     rubric: rubric(), scores, comment: a.comment, completed_at: a.completed_at });
 });
 E.post('/assignments/:id', (req, res) => {
@@ -161,31 +159,28 @@ A.use(requireRole('admin'));
 A.get('/analytics', (req, res) => res.json(analytics(req.query)));
 
 A.get('/participants', (req, res) => {
-  res.json(all(`SELECT p.id, p.code, p.display_name, p.condition_order, p.round, p.condition, p.status, p.demographics, p.created_at, p.started_at, p.completed_at,
-    (SELECT COUNT(*) FROM responses r WHERE r.participant_id = p.id AND r.step = 'done' AND r.phase = 'main') AS main_done,
-    (SELECT COUNT(*) FROM responses r WHERE r.participant_id = p.id AND r.step = 'done' AND r.phase = 'final') AS final_done,
+  res.json(all(`SELECT p.id, p.code, p.display_name, p.condition_order, p.form_order, p.round, p.condition, p.status, p.demographics, p.created_at, p.started_at, p.completed_at,
+    (SELECT COUNT(*) FROM responses r WHERE r.participant_id = p.id AND r.step = 'done' AND r.form IS NOT NULL) AS main_done,
     (SELECT COUNT(*) FROM ai_interactions i JOIN responses r ON r.id = i.response_id WHERE r.participant_id = p.id) AS ai_prompts
     FROM participants p ORDER BY p.id DESC`).map((p) => ({ ...p, demographics: p.demographics ? JSON.parse(p.demographics) : null })));
 });
 // Admin registration of anonymous participants (ID + one-time-visible access key). No names are stored.
 A.post('/participants', (req, res) => {
   const count = Number(req.body?.count ?? 1);
-  const condition = req.body?.condition ? Number(req.body.condition) : null;
   if (!Number.isInteger(count) || count < 1 || count > 200) throw new Rule('Count must be 1–200.', 400);
-  if (condition != null && ![1, 2, 3, 4].includes(condition)) throw new Rule('Condition must be 1–4.', 400);
   const created = tx(() => Array.from({ length: count }, () => {
     let code;
     do code = `P-${randomCode(6)}`; while (one('SELECT 1 FROM users WHERE username = ?', code));
     const key = randomCode(10);
     const { lastInsertRowid } = run(`INSERT INTO users (role, username, password_hash) VALUES ('participant', ?, ?)`, code, hashSecret(key));
-    run('INSERT INTO participants (user_id, code, condition) VALUES (?, ?, ?)', lastInsertRowid, code, condition);
-    return { code, key, condition };
+    run('INSERT INTO participants (user_id, code) VALUES (?, ?)', lastInsertRowid, code);
+    return { code, key };
   }));
-  audit(req.user.id, 'participants.create', { count, condition, codes: created.map((c) => c.code) });
+  audit(req.user.id, 'participants.create', { count, codes: created.map((c) => c.code) });
   res.json(created);
 });
 
-A.get('/task-counts', (_req, res) => res.json(one(`SELECT SUM(phase='main') AS main, SUM(phase='final') AS final FROM tasks WHERE active = 1`)));
+A.get('/task-counts', (_req, res) => res.json(one(`SELECT COUNT(*) AS per_form FROM tasks WHERE active = 1 AND phase = 'main' AND task_set = 1`)));
 
 const participantById = (id) => {
   const p = one('SELECT * FROM participants WHERE id = ?', Number(id));
@@ -195,8 +190,8 @@ const participantById = (id) => {
 
 A.get('/participants/:id', (req, res) => {
   const p = participantById(req.params.id);
-  const responses = all(`SELECT r.*, t.title, t.answer_type, t.correct_answer FROM responses r JOIN tasks t ON t.id = r.task_id
-                         WHERE r.participant_id = ? ORDER BY r.phase DESC, t.sort_order, t.id`, p.id).map((r) => ({
+  const responses = all(`SELECT r.*, t.title, t.item_code, t.topic, t.answer_type, t.correct_answer, t.ai_misleading, t.ai_planted_answer FROM responses r JOIN tasks t ON t.id = r.task_id
+                         WHERE r.participant_id = ? ORDER BY r.round, t.sort_order, t.id`, p.id).map((r) => ({
     ...r,
     ai: all('SELECT * FROM ai_interactions WHERE response_id = ? ORDER BY id', r.id),
     evaluation: one('SELECT * FROM critical_evaluations WHERE response_id = ?', r.id) ?? null,
@@ -205,17 +200,6 @@ A.get('/participants/:id', (req, res) => {
   }));
   res.json({ ...p, demographics: p.demographics ? JSON.parse(p.demographics) : null,
     consent: one('SELECT * FROM consents WHERE participant_id = ?', p.id) ?? null, responses });
-});
-
-// Pre-assign a condition (used by the between-subjects design). Locked once tasks start.
-A.patch('/participants/:id', (req, res) => {
-  const p = participantById(req.params.id);
-  const c = req.body?.condition === null ? null : Number(req.body?.condition);
-  if (c !== null && ![1, 2, 3, 4].includes(c)) throw new Rule('Condition must be 1–4.', 400);
-  if (!['registered', 'consented', 'profiled'].includes(p.status)) throw new Rule('Condition is locked once the participant has started tasks.');
-  run('UPDATE participants SET condition = ? WHERE id = ?', c, p.id);
-  audit(req.user.id, 'participant.condition', { code: p.code, from: p.condition, to: c });
-  res.json({ ok: true });
 });
 
 A.post('/participants/:id/reset-key', (req, res) => {
@@ -259,7 +243,7 @@ A.delete('/participants/:id', (req, res) => {
 });
 
 // Tasks
-const PHASES = ['main', 'final'], CATS = ['logical', 'analytical', 'critical', 'general', 'scenario'], TYPES = ['open', 'choice', 'numeric', 'exact'];
+const PHASES = ['main'], CATS = ['logical', 'analytical', 'critical', 'general', 'scenario'], TYPES = ['open', 'choice', 'numeric', 'exact'];
 function taskInput(b = {}) {
   const s = (v, max = 20000) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
   const t = { phase: b.phase, category: b.category, answer_type: b.answer_type, title: s(b.title, 200), description: s(b.description),
@@ -267,12 +251,12 @@ function taskInput(b = {}) {
     tolerance: b.tolerance === '' || b.tolerance == null ? null : Number(b.tolerance),
     time_limit_sec: b.time_limit_sec === '' || b.time_limit_sec == null ? null : Number(b.time_limit_sec),
     sort_order: Number(b.sort_order) || 0, active: b.active === false || b.active === 0 ? 0 : 1,
-    task_set: b.phase === 'main' ? Number(b.task_set) : null,
+    task_set: Number(b.task_set), item_code: s(b.item_code, 40) || null, topic: s(b.topic, 120) || null, rationale: s(b.rationale, 4000) || null,
     ai_misleading: b.ai_misleading === true || b.ai_misleading === 'on' ? 1 : 0, ai_planted_answer: s(b.ai_planted_answer, 2000) || null };
   if (!t.ai_misleading) t.ai_planted_answer = null;
   if (t.ai_misleading && (t.phase !== 'main' || !t.ai_planted_answer)) throw new Rule('A misleading-AI task must be a main task with a planted (wrong) answer.', 400);
   if (t.ai_misleading && t.ai_planted_answer === t.correct_answer) throw new Rule('The planted AI answer must differ from the correct answer.', 400);
-  if (t.phase === 'main' && ![1, 2, 3, 4].includes(t.task_set)) throw new Rule('Main tasks need a round set (1–4).', 400);
+  if (![1, 2, 3, 4].includes(t.task_set)) throw new Rule('Each question needs a form (M1–M4).', 400);
   if (!PHASES.includes(t.phase) || !CATS.includes(t.category) || !TYPES.includes(t.answer_type)) throw new Rule('Phase, category and answer type are required.', 400);
   if (!t.title || !t.description) throw new Rule('Title and problem description are required.', 400);
   if (t.answer_type === 'choice') {
@@ -288,9 +272,9 @@ function taskInput(b = {}) {
   if (t.time_limit_sec != null && !(Number.isInteger(t.time_limit_sec) && t.time_limit_sec > 0)) throw new Rule('Time limit must be a whole number of seconds.', 400);
   return t;
 }
-const TASK_COLS = ['phase', 'task_set', 'category', 'answer_type', 'title', 'description', 'instructions', 'options', 'correct_answer', 'tolerance', 'time_limit_sec', 'sort_order', 'active', 'ai_misleading', 'ai_planted_answer'];
+const TASK_COLS = ['phase', 'task_set', 'item_code', 'topic', 'rationale', 'category', 'answer_type', 'title', 'description', 'instructions', 'options', 'correct_answer', 'tolerance', 'time_limit_sec', 'sort_order', 'active', 'ai_misleading', 'ai_planted_answer'];
 A.get('/tasks', (_req, res) => res.json(all(`SELECT t.*, (SELECT COUNT(*) FROM responses r WHERE r.task_id = t.id) AS response_count
-                                             FROM tasks t ORDER BY t.phase DESC, t.task_set, t.sort_order, t.id`)));
+                                             FROM tasks t ORDER BY t.task_set, t.sort_order, t.id`)));
 A.post('/tasks', (req, res) => {
   const t = taskInput(req.body);
   const { lastInsertRowid } = run(`INSERT INTO tasks (${TASK_COLS}) VALUES (${TASK_COLS.map(() => '?')})`, ...TASK_COLS.map((c) => t[c]));
@@ -309,8 +293,11 @@ A.put('/tasks/:id', (req, res) => {
   run(`UPDATE tasks SET ${TASK_COLS.map((c) => `${c} = ?`)} WHERE id = ?`, ...TASK_COLS.map((c) => t[c]), id);
   audit(req.user.id, 'task.update', { id, title: t.title, rescore: old.correct_answer !== t.correct_answer || old.tolerance !== t.tolerance });
   if (old.correct_answer !== t.correct_answer || old.tolerance !== t.tolerance) {
-    for (const r of all('SELECT id, initial_answer, final_answer FROM responses WHERE task_id = ?', id))
-      run('UPDATE responses SET auto_score_initial = ?, auto_score_final = ? WHERE id = ?', X.autoScore(t, r.initial_answer), X.autoScore(t, r.final_answer), r.id);
+    for (const r of all('SELECT * FROM responses WHERE task_id = ?', id)) {
+      const fin = X.autoScore(t, r.final_answer), last = X.autoScore(t, r.ai_last_answer);
+      run('UPDATE responses SET auto_score_final = ?, ai_first_correct = ?, ai_last_correct = ?, review_outcome = ? WHERE id = ?',
+        fin, X.autoScore(t, r.ai_first_answer), last, r.condition === 3 && r.step === 'done' ? X.reviewOutcome(last, fin) : r.review_outcome, r.id);
+    }
   }
   res.json({ ok: true });
 });
@@ -366,7 +353,7 @@ A.patch('/staff/:id', (req, res) => {
 // Evaluation assignments: each eligible answer goes to N distinct evaluators, least-loaded first.
 A.get('/assignments', (_req, res) => {
   res.json({
-    pending_answers: one(`SELECT COUNT(*) AS n FROM responses r JOIN tasks t ON t.id = r.task_id WHERE t.answer_type = 'open' AND r.step = 'done'`).n,
+    pending_answers: one(`SELECT COUNT(*) AS n FROM responses r WHERE r.step = 'done' AND r.justification IS NOT NULL`).n,
     assignments: all(`SELECT a.id, a.answer_kind, a.assigned_at, a.completed_at, u.username AS evaluator, p.code, r.condition, t.title
                       FROM eval_assignments a JOIN users u ON u.id = a.evaluator_id JOIN responses r ON r.id = a.response_id
                       JOIN participants p ON p.id = r.participant_id JOIN tasks t ON t.id = r.task_id ORDER BY a.id DESC LIMIT 500`),
@@ -374,16 +361,14 @@ A.get('/assignments', (_req, res) => {
 });
 A.post('/assignments/auto', (req, res) => {
   const per = Number(req.body?.per_answer) || allSettings().evaluators_per_answer;
-  const includeObjective = !!req.body?.include_objective;
   const evaluators = all(`SELECT id FROM users WHERE role = 'evaluator' AND active = 1`);
   if (!evaluators.length) throw new Rule('Create at least one active evaluator first.');
   const load = new Map(evaluators.map((e) => [e.id, one('SELECT COUNT(*) AS n FROM eval_assignments WHERE evaluator_id = ? AND completed_at IS NULL', e.id).n]));
-  const answers = all(`SELECT r.id, r.initial_answer, r.final_answer FROM responses r JOIN tasks t ON t.id = r.task_id
-                       WHERE r.step = 'done' ${includeObjective ? '' : "AND t.answer_type = 'open'"}`);
+  // Every completed answer's justification is scored (0–4 × 5 criteria), blind to condition and participant.
+  const answers = all(`SELECT r.id FROM responses r WHERE r.step = 'done' AND r.justification IS NOT NULL`);
   let created = 0;
   tx(() => {
-    for (const r of answers) for (const kind of ['initial', 'final']) {
-      if ((kind === 'initial' ? r.initial_answer : r.final_answer) == null) continue;
+    for (const r of answers) for (const kind of ['final']) {
       const have = new Set(all('SELECT evaluator_id FROM eval_assignments WHERE response_id = ? AND answer_kind = ?', r.id, kind).map((x) => x.evaluator_id));
       const pool = evaluators.filter((e) => !have.has(e.id)).sort((a, b) => load.get(a.id) - load.get(b.id) || Math.random() - 0.5);
       for (const e of pool.slice(0, Math.max(0, per - have.size))) {
@@ -393,7 +378,7 @@ A.post('/assignments/auto', (req, res) => {
       }
     }
   });
-  audit(req.user.id, 'assignments.auto', { per, includeObjective, created });
+  audit(req.user.id, 'assignments.auto', { per, created });
   res.json({ created });
 });
 
@@ -407,8 +392,7 @@ A.put('/settings', (req, res) => {
     if (typeof v !== typeof DEFAULT_SETTINGS[k]) throw new Rule(`Setting ${k} has the wrong type.`, 400);
     if (k === 'ai_provider' && !providers[v]) throw new Rule('Unknown AI provider.', 400);
     if (k === 'ai_effort' && !['low', 'medium', 'high', 'xhigh', 'max'].includes(v)) throw new Rule('Invalid effort level.', 400);
-    if (k === 'ai_style' && !['answer', 'tutor'].includes(v)) throw new Rule('Invalid assistant style.', 400);
-    if (k === 'study_design' && !['within', 'between'].includes(v)) throw new Rule('Invalid study design.', 400);
+    if (['hitl_min_rounds', 'justification_min_chars', 'ai_max_prompts_per_task'].includes(k) && !(Number.isInteger(v) && v >= 0 && v <= 50)) throw new Rule(`${k} must be a whole number from 0 to 50.`, 400);
     if (k === 'participant_access' && !['name', 'code'].includes(v)) throw new Rule('Invalid participant access mode.', 400);
     if (k === 'demographic_fields' && !(Array.isArray(v) && v.every((f) => /^[a-z][a-z0-9_]*$/.test(f.key) && f.label && Array.isArray(f.options) && f.options.length)))
       throw new Rule('Each demographic field needs a key (lowercase), label and options.', 400);
@@ -423,7 +407,8 @@ A.post('/ai/test', async (req, res) => {
   const s = allSettings();
   const t0 = Date.now();
   try {
-    const out = await providers[s.ai_provider]({ model: s.ai_model, system: 'Reply with the single word OK.', messages: [{ role: 'user', content: 'Connection test' }], maxTokens: 50, effort: 'low' });
+    const out = await providers[s.ai_provider]({ model: s.ai_model, system: 'Reply with the single word OK, then a final line "ANSWER: A".', messages: [{ role: 'user', content: 'Connection test' }], maxTokens: 50, effort: 'low',
+      mock: { options: ['OK'], correct: 'OK', planted: null, condition: 2, first: true } });
     res.json({ ok: true, provider: s.ai_provider, model: out.model, text: out.text.slice(0, 300), latency_ms: Date.now() - t0 });
   } catch (e) {
     res.json({ ok: false, provider: s.ai_provider, error: String(e.message).slice(0, 300) });

@@ -85,7 +85,7 @@ export const secs = (s) => {
 };
 export const dt = (iso) => (iso ? new Date(iso).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }) : '—');
 export const tm = (iso) => (iso ? new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
-export const CONDITIONS = { 1: 'No AI', 2: 'AI from start', 3: 'Attempt first, then AI', 4: 'Attempt, AI, critical evaluation' };
+export const CONDITIONS = { 1: 'Human only', 2: 'AI only', 3: 'Human-in-the-loop' };
 export const condBadge = (c) => (c ? html`<span class="badge"><span class="dot cond-${c}"></span>C${c} · ${CONDITIONS[c]}</span>` : html`<span class="badge">Unassigned</span>`);
 export const STATUS = { registered: ['Not started', ''], consented: ['Consented', 'blue'], profiled: ['Profile done', 'blue'], main: ['Main tasks', 'warn'],
   final: ['Final assessment', 'warn'], completed: ['Completed', 'good'], withdrawn: ['Withdrawn', 'bad'] };

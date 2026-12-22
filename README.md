@@ -1,14 +1,34 @@
-# GenAI Usage Patterns & Independent Problem-Solving: Study Platform
+# Human-in-the-Loop in AI-Assisted Software Engineering Problem Solving: Study Platform
 
-Research platform for a controlled experiment with four AI-assistance conditions, a final no-AI assessment, blind human scoring and analysis-ready exports.
+Research platform for a within-subjects experiment: does solving problems become more accurate and better justified when the human works *with* the AI (clarifies context, gives feedback, asks for revisions, reviews critically), compared with taking the AI's answer directly or solving alone?
 
-**Configurable design (Admin → Settings):**
-- `study_design = within` (default): every participant does all four conditions, one per round. Paired analysis.
-- `study_design = between`: each participant gets **one** condition, balanced or pre-assigned by the admin. Their final independent test is tagged with that condition, so group differences on new, no-AI problems can be compared. Permutation tests.
-- `participant_access = name` (default): join by typing a name.
-- `participant_access = code`: the admin registers anonymous IDs with one-time access keys, and no names are stored (recommended under UK GDPR data minimisation).
+**Protocol**
+- **Entry and setup:** name entry, then consent, then demographics.
+- **Three stages × 5 multiple-choice questions** (Software Architecture). For every question the participant gives an answer, a justification, a confidence rating and a mental-effort rating.
+  - **C1 Human only:** no AI.
+  - **C2 AI only:** the AI receives the full question and answers once; its answer *is* the participant's answer, and they only justify it.
+  - **C3 Human-in-the-loop:**
+    1. The AI gives a first answer and asks clarifying questions.
+    2. The participant replies at least `hitl_min_rounds` (2) times, and the AI revises or defends its answer.
+    3. The participant completes a structured critical review.
+    4. The participant gives their own final answer and justification.
+- **Counterbalancing:** the condition order uses all 6 permutations. The forms M1–M4 rotate: each participant gets 3 of the 4, and every block of 24 participants balances each condition × form pair (6 times each).
+- **Deliberately wrong AI answer:** one question per form (`M1-02`, `M2-03`, `M3-04`, `M4-05`). In C2 the error passes straight through. In C3 the AI keeps it unless the participant names a specific, correct problem. A debrief is shown at the end.
+- **End of study:** self-estimate of the score, then the results page and the debrief.
 
-**Default (within-subjects, name entry):** participants see a welcome page, enter their name only, and press **Start Experiment**. The server creates an anonymous UUID Participant ID and a persistent 30-day browser session, then opens the experiment introduction. Refreshing or reopening the browser on the same device resumes that same participant and never creates a duplicate record. Each participant completes four rounds, one per condition, on four different task sets. The condition order follows a balanced Latin square (Williams design), assigned in rotation. Then comes the final no-AI assessment and a personal results page. Names are visible to admins only. All analysis and exports use the anonymous Participant ID. Staff (admin, evaluators) sign in separately with a password via the "Research staff sign in" link.
+**Measures** (exported per answer in `responses.csv`):
+- Accuracy.
+- The AI's first and post-negotiation recommendation, with their correctness.
+- Feedback rounds.
+- Review outcome: fixed, broke, kept right or kept wrong.
+- Whether the participant copied the planted wrong answer.
+- Justification quality: 5 criteria × 0–4 = 0–20, scored by blind evaluators.
+- Confidence, mental effort and time.
+- Stage, form, topic, condition order and form order.
+
+**Analysis (Admin → Overview):** paired sign tests for RQ1 (C3 vs C2), RQ2 (C3 vs C1) and RQ3 (C2 vs C1); the negotiation effect in C3 (RQ4); AI-right vs AI-wrong accuracy and over-reliance (RQ5); H4 justification quality; H5 effort and time; control checks by stage position and by form.
+
+**Question bank:** `bank/software-architecture-bank.json` (SA-DRAFT-0.1). Only the experimental forms M1–M4 are imported; the bank's T1–T4 forms belong to a different design. It is a draft, not yet expert-reviewed or piloted. The planted wrong answers and the AI's protocol instructions are only acceptable with ethics approval.
 
 ## Run
 
@@ -38,51 +58,38 @@ server/analytics.js   descriptive stats from collected data only
 server/export.js      flat analysis tables
 server/index.js       HTTP API, role checks, admin/evaluator/participant routes
 public/js/*.js        participant flow, admin console, evaluator console
-test/workflow.test.js bypass tests for all four conditions + final assessment
+test/workflow.test.js end-to-end protocol tests (counterbalancing, C1–C3 rules, planted error, analytics, export)
 ```
 
-## Assessment development
-
-The current seeded items are explicitly sample placeholders. The construct-informed pilot specification, original 40-task bank, short-form allocation strategy, post-test, blind-scoring workflow, validation gate, and database extension are in [docs/scientific-assessment-system.md](docs/scientific-assessment-system.md). It is not a validated instrument and must be expert-reviewed and piloted before any task is activated for research data collection.
-
 ### How condition restrictions are enforced
-The browser never decides what is allowed. Each participant × task row in `responses` has a server-side `step`:
+The browser never decides what is allowed. Each participant × question row in `responses` has a server-side `step`:
 
-Each round sets the participant's current condition; responses store `round` and `condition`. Round *n* always uses task set *n*.
-
-| Condition | Steps (main tasks) | AI allowed at |
+| Condition | Steps | AI |
 |---|---|---|
-| 1 No AI | `final` | never |
-| 2 AI from start | `final` | `final` |
-| 3 Attempt → AI | `initial` → `final` | `final` (after initial submitted) |
-| 4 Attempt → AI → evaluate | `initial` → `ai` → `evaluate` → `final` | `ai` only (at least 1 reply required to move on) |
-| Final assessment (all) | `final` | never |
+| C1 Human only | `final` | never |
+| C2 AI only | `ai` → `final` | one call that sends the full question; the answer is locked to the AI's recommendation |
+| C3 Human-in-the-loop | `ai` → `evaluate` → `final` | question, then ≥ `hitl_min_rounds` feedback turns; closed during review |
 
-Every action (`/api/p/initial`, `/ai`, `/to-evaluate`, `/evaluation`, `/final`) applies only to the participant's *current* task in the *current* round, re-checks the step, and is rejected with 403/409 otherwise. No task action is possible until the round's intro has been acknowledged. Correct answers are never sent to participants, and the instructions for other conditions are never revealed.
+Every action (`/api/p/ai`, `/to-evaluate`, `/evaluation`, `/final`) applies only to the current question in the current stage, re-checks the step, and is rejected with 403/409 otherwise. The key, the planted wrong answer and the reference rationale are never sent to participants.
 
-### What is recorded
-Server timestamps for task open, initial submit, AI unlock, evaluation open/submit and final submit; `time_initial_ms`, `time_total_ms`, attempts, Levenshtein edit distance and a changed flag between initial and final answers; accept/modify/reject; mental effort (Paas 1–9); every AI prompt and reply with request/response time, latency, model, tokens, stop reason and errors; auto scores (objective items); human rubric scores per evaluator × criterion.
-
-## Measures added from prior research
-- **Same item with and without AI:** each round set has an *honest-AI* reasoning item and a *lure* item where the AI argues for the tempting wrong answer (`tasks.ai_misleading`, `ai_planted_answer`). This follows overreliance studies in the judge–advisor paradigm. Because of the Latin square, each item is also answered without AI by other participants.
-- **Confidence (0–100%)** with every answer: calibration and over-confidence with vs without AI.
-- **Self-estimate** of total score at the end, versus actual. Bastani et al. (PNAS 2025) found AI users over-optimistic about their learning.
-- **Tutor vs answer mode** for the assistant (`ai_style`), echoing the "GPT Tutor" condition in the same study.
-- **Leaving the page** during a task (`responses.focus_losses`) as an integrity flag for outside AI use.
-- **Debrief** is shown automatically when a participant met a misleading-AI item (deception requires ethics approval).
-
-The admin overview opens with **"Did AI help or hurt?"**: paired, per-person comparisons with exact sign tests, AI-right vs AI-wrong accuracy, the rate of copying the wrong AI by condition, answers fixed or broken after seeing AI, confidence gaps, and self-assessment.
+### How the AI's recommendation is recorded
+The AI ends every reply with `ANSWER: <letter>`. The server parses it into `ai_interactions.recommendation`, keeps `ai_first_answer` and `ai_last_answer` on the response, and treats a reply without a recommendation as an error that the participant can retry. On deliberately wrong items the system prompt tells the model which option to defend, and in C3 what counts as a valid objection.
 
 ## Privacy & ethics
 Participants give only a name (no email or password). The name is stored in `participants.display_name`, shown only in the admin console, and excluded from exports and evaluator views. Treat it as personal data under UK GDPR, or switch to pseudonyms if the ethics approval requires it. Resuming works through a 30-day browser session on the same device. Consent is versioned and stored with a hash of the exact text. Evaluators score blind (no ID, condition or AI transcript). Admin actions are audit-logged. Per-participant withdrawal and permanent erasure are supported. Login is throttled, sessions use HttpOnly SameSite=Strict cookies, and CSP is enabled.
 
 ## Configurable decisions (not fixed by this software)
-All of these are in **Admin → Settings / Tasks / Evaluation**: consent and information text (drafts must be replaced with ethics-approved wording), per-condition instructions, demographic questions, the cognitive-load item, the accept/modify/reject question for C2/C3, AI model, effort level, system prompt, whether the AI sees the task text, prompt limits, the task bank (sample tasks are placeholders), rubric criteria, evaluators per answer, and the retention statement.
+In **Admin → Settings / Tasks / Evaluation**:
+- **Texts:** consent and information text (drafts must be replaced with ethics-approved wording), per-condition instructions, the debrief.
+- **Participants:** demographic questions; the participant access mode (name, or ID + key).
+- **Protocol:** the minimum number of C3 feedback rounds, the minimum justification length, and the confidence, effort and self-estimate items.
+- **AI:** model, effort level, base system prompt, message limit per question.
+- **Questions:** which question per form the AI is deliberately wrong on, and the planted option.
+- **Scoring:** the rubric criteria and the number of evaluators per answer.
 
 ## Known limits / next steps
-- Task set *n* is always used in round *n*, so set difficulty is balanced across conditions by the Latin square but not crossed independently. Keep the sets parallel.
-- Entering the same name again on another device starts a new participant: there is no cross-device resume.
-- Time limits are soft (displayed, not enforced).
-- Dashboard is descriptive only. Inter-rater reliability (ICC/κ) should be computed from the `human_scores` export.
-- Retention: per-participant erasure, plus a bulk purge of participants who finished before a chosen date (Data export → Data retention). There is no automatic schedule.
-- No dark mode; staff UI is English only.
+- The question bank is a draft. Form equivalence must be confirmed in a pilot (Overview → "accuracy by question form").
+- Meaningful AI behaviour needs a real provider (`ANTHROPIC_API_KEY`). The mock only simulates the protocol shape: it overturns a planted error when the participant names the correct option letter.
+- Participants from the earlier 4-condition design keep their data, excluded from the new analysis (`responses.form IS NULL`). Anyone mid-way restarts under the new protocol.
+- Entering the same name on another device starts a new participant.
+- Retention: per-participant erasure and a bulk purge by date. There is no automatic schedule.
